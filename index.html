@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>Ворчливые продукты — сортировка на полках</title>
+    <link rel="stylesheet" crossorigin href="./assets/index-CCApJrEH.css">
+      <script>window.__GG_ENTRY__="./assets/index-C40rfAmD.js";</script>
+    <script>
+/*
+ * Адаптер Пикабу Игр для «Ворчливых продуктов».
+ * Встраивается в index.html только в сборке для Пикабу (builds/pikabu/build.mjs),
+ * исходники игры не меняет.
+ *
+ * Что делает:
+ *  1. Подключает SDK Пикабу (https://games.pikabu.ru/sdk/sdk.js), вызывает PkbSDK.init().
+ *  2. Облачные сохранения (обязательны на Пикабу): до старта игры переносит ключи
+ *     goods_master_* и gm-* из sdk.storage в localStorage, а дальше зеркалит каждую
+ *     запись localStorage этих ключей в sdk.storage и периодически вызывает flush().
+ *  3. Автопауза звука при сворачивании вкладки и на время рекламы (suspend всех AudioContext).
+ *  4. Реклама: мост window.PokiSDK → sdk.ads (fullscreen между уровнями, rewarded за награды).
+ *  5. Запускает бандл игры и после первого экрана вызывает sdk.gameStarted().
+ * Вне платформы (SDK не загрузился) игра просто работает на localStorage.
+ */
+(function () {
+  'use strict';
+
+  var SDK_URL = 'https://games.pikabu.ru/sdk/sdk.js';
+  var SDK_TIMEOUT_MS = 8000;
+  // Сохраняем прогресс и настройки. Логи аналитики не шлём: лимит хранилища 200 КБ.
+  var SYNC_RE = /^(goods_master_|gm-)/;
+  var SKIP = { goods_master_events_v1: 1, goods_master_telemetry_v1: 1 };
+  var FLUSH_DELAY_MS = 2500; // лимит Пикабу: 100 flush за 5 минут
+  var FLUSH_MIN_GAP_MS = 4000;
+
+  function synced(key) {
+    return typeof key === 'string' && SYNC_RE.test(key) && !SKIP[key];
+  }
+  function log() {
+    try { console.info.apply(console, ['[pikabu]'].concat([].slice.call(arguments))); } catch (e) { /* */ }
+  }
+
+  // ---------- звук: пауза в фоне ----------
+  var contexts = [];
+  var suspendedByUs = [];
+  ['AudioContext', 'webkitAudioContext'].forEach(function (name) {
+    var Orig = window[name];
+    if (typeof Orig !== 'function') return;
+    function Tracked(opts) {
+      var ctx = opts === undefined ? new Orig() : new Orig(opts);
+      contexts.push(ctx);
+      if (document.hidden) { try { ctx.suspend(); suspendedByUs.push(ctx); } catch (e) { /* */ } }
+      return ctx;
+    }
+    Tracked.prototype = Orig.prototype;
+    window[name] = Tracked;
+  });
+  function onHidden() {
+    contexts.forEach(function (ctx) {
+      if (ctx.state === 'running') { ctx.suspend(); if (suspendedByUs.indexOf(ctx) < 0) suspendedByUs.push(ctx); }
+    });
+    flushNow();
+  }
+  function onVisible() {
+    var list = suspendedByUs; suspendedByUs = [];
+    list.forEach(function (ctx) { if (ctx.state === 'suspended') ctx.resume(); });
+  }
+  document.addEventListener('visibilitychange', function () { document.hidden ? onHidden() : onVisible(); });
+  window.addEventListener('pagehide', onHidden);
+
+  // ---------- облачные сохранения ----------
+  var sdk = null;
+  var flushTimer = 0;
+  var lastFlush = 0;
+  var dirty = false;
+  var saveBroken = false;
+
+  function flushNow() {
+    if (!sdk || !dirty || saveBroken) return;
+    var gap = Date.now() - lastFlush;
+    if (gap < FLUSH_MIN_GAP_MS) { scheduleFlush(FLUSH_MIN_GAP_MS - gap); return; }
+    clearTimeout(flushTimer); flushTimer = 0;
+    dirty = false; lastFlush = Date.now();
+    sdk.storage.flush().then(function (r) {
+      if (r && r.success === false) {
+        log('flush failed:', r.reason);
+        if (r.reason === 'REVISION_CONFLICT' || r.reason === 'QUOTA_EXCEEDED') saveBroken = true;
+        else { dirty = true; scheduleFlush(FLUSH_DELAY_MS * 4); }
+      }
+    }, function (e) { log('flush error', e); dirty = true; scheduleFlush(FLUSH_DELAY_MS * 4); });
+  }
+  function scheduleFlush(ms) {
+    if (flushTimer) return;
+    flushTimer = setTimeout(function () { flushTimer = 0; flushNow(); }, ms);
+  }
+  function markDirty() { dirty = true; scheduleFlush(FLUSH_DELAY_MS); }
+
+  var proto = Storage.prototype;
+  var origSet = proto.setItem;
+  var origRemove = proto.removeItem;
+  var origClear = proto.clear;
+
+  function localKeys() {
+    var out = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (synced(k)) out.push(k);
+    }
+    return out;
+  }
+
+  function hydrateFromCloud() {
+    var cloud = sdk.storage.getAll() || {};
+    var cloudKeys = Object.keys(cloud).filter(synced);
+    if (cloudKeys.length) {
+      // В облаке есть прогресс: оно главнее локальной копии.
+      localKeys().forEach(function (k) { if (!(k in cloud)) origRemove.call(localStorage, k); });
+      cloudKeys.forEach(function (k) {
+        var v = cloud[k];
+        origSet.call(localStorage, k, typeof v === 'string' ? v : JSON.stringify(v));
+      });
+      log('progress restored from cloud:', cloudKeys.length, 'keys');
+    } else {
+      // Облако пустое: переносим туда то, что уже есть в браузере.
+      var keys = localKeys();
+      keys.forEach(function (k) { sdk.storage.set(k, localStorage.getItem(k)); });
+      if (keys.length) markDirty();
+    }
+  }
+
+  function patchStorage() {
+    proto.setItem = function (key, value) {
+      origSet.call(this, key, value);
+      if (this === localStorage && synced(String(key))) {
+        try { sdk.storage.set(String(key), String(value)); markDirty(); } catch (e) { log('set error', e); }
+      }
+    };
+    proto.removeItem = function (key) {
+      origRemove.call(this, key);
+      if (this === localStorage && synced(String(key))) {
+        try { sdk.storage.remove(String(key)); markDirty(); } catch (e) { log('remove error', e); }
+      }
+    };
+    proto.clear = function () {
+      var keys = this === localStorage ? localKeys() : [];
+      origClear.call(this);
+      if (keys.length) {
+        try { keys.forEach(function (k) { sdk.storage.remove(k); }); markDirty(); } catch (e) { log('clear error', e); }
+      }
+    };
+  }
+
+  // ---------- реклама ----------
+  // Игра (src/sdk.ts) сама вызывает window.PokiSDK, если он есть; иначе показывает имитацию рекламы.
+  // Отдаём ей мост к sdk.ads Пикабу. Звук на время показа ставим на паузу.
+  // Пауза игры на время рекламы: придерживаем кадры requestAnimationFrame
+  // (движок ограничивает шаг 0.05 с, поэтому после рекламы таймер уровня не прыгает).
+  var origRaf = window.requestAnimationFrame.bind(window);
+  var adActive = false;
+  var heldFrames = [];
+  window.requestAnimationFrame = function (cb) {
+    if (adActive) { heldFrames.push(cb); return 0; }
+    return origRaf(cb);
+  };
+  var adAudio = [];
+  function pauseAudioForAd() {
+    adActive = true;
+    contexts.forEach(function (ctx) { if (ctx.state === 'running') { ctx.suspend(); adAudio.push(ctx); } });
+  }
+  function resumeAudioAfterAd() {
+    adActive = false;
+    var frames = heldFrames; heldFrames = [];
+    frames.forEach(function (cb) { origRaf(cb); });
+    var list = adAudio; adAudio = [];
+    if (document.hidden) { list.forEach(function (c) { if (suspendedByUs.indexOf(c) < 0) suspendedByUs.push(c); }); return; }
+    list.forEach(function (ctx) { if (ctx.state === 'suspended') ctx.resume(); });
+  }
+  function showAd(kind) {
+    var ad = sdk && sdk.ads && sdk.ads[kind];
+    if (!ad || !ad.isSupported) return Promise.resolve(null);
+    return ad.canShow().then(function (ok) {
+      if (!ok) return null;
+      pauseAudioForAd();
+      return ad.show().then(function (r) { resumeAudioAfterAd(); return r; },
+        function (e) { resumeAudioAfterAd(); log(kind + ' ad error', e); return null; });
+    }, function () { return null; });
+  }
+  function installAdsBridge() {
+    window.PokiSDK = {
+      gameplayStart: function () {},
+      gameplayStop: function () {},
+      commercialBreak: function () { return showAd('fullscreen').then(function () {}); },
+      // Награда только если досмотрели (reward: true). Нет рекламы / блокировщик → без награды.
+      rewardedBreak: function () { return showAd('rewarded').then(function (r) { return !!(r && r.reward); }); },
+    };
+  }
+
+  // ---------- загрузка SDK ----------
+  function withTimeout(promise, ms) {
+    return new Promise(function (resolve, reject) {
+      var t = setTimeout(function () { reject(new Error('timeout')); }, ms);
+      promise.then(function (v) { clearTimeout(t); resolve(v); }, function (e) { clearTimeout(t); reject(e); });
+    });
+  }
+  function loadSdkScript() {
+    return new Promise(function (resolve, reject) {
+      if (window.PkbSDK) { resolve(); return; }
+      var s = document.createElement('script');
+      s.src = SDK_URL;
+      s.async = true;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('sdk.js not loaded')); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function startGame() {
+    var entry = window.__GG_ENTRY__;
+    return import(entry).then(function () {
+      if (!sdk) return;
+      // gameStarted() — когда ресурсы загружены и показан первый экран (главное меню).
+      var done = function () {
+        requestAnimationFrame(function () { requestAnimationFrame(function () {
+          try { sdk.gameStarted(); log('gameStarted'); } catch (e) { log('gameStarted error', e); }
+        }); });
+      };
+      if (document.readyState === 'complete') done(); else window.addEventListener('load', done, { once: true });
+    });
+  }
+
+  withTimeout(loadSdkScript().then(function () { return window.PkbSDK.init(); }), SDK_TIMEOUT_MS)
+    .then(function (instance) {
+      sdk = instance;
+      window.__pikabuSdk = sdk;
+      try {
+        hydrateFromCloud();
+        patchStorage();
+        if (sdk.on) sdk.on('storageSaveError', function (reason) { log('storageSaveError', reason); });
+      } catch (e) { log('storage init error', e); }
+      installAdsBridge();
+      log('SDK ready');
+    }, function (e) {
+      log('SDK unavailable, offline mode:', e && e.message);
+    })
+    .then(startGame)
+    .catch(function (e) { console.error('[pikabu] game start failed', e); });
+})();
+
+    </script>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+
+      <!-- Main Menu Overlay (Boutique Store Hero + 4-Tab Bottom Navigation) -->
+      <section id="main-menu" class="main-menu">
+        <canvas id="menu-bg-canvas" class="menu-bg-canvas"></canvas>
+
+        <div class="menu-top-bar">
+          <div class="menu-coin-pill">
+            <span class="coin-disc">🪙</span>
+            <span id="menu-coins">100</span>
+          </div>
+          <div class="menu-top-right">
+            <div id="menu-streak" class="menu-streak-pill">
+              <span>🔥</span>
+              <span id="menu-streak-val">0</span>
+            </div>
+
+            <button id="btn-menu-settings" data-open-settings class="icon-btn menu-settings-btn" type="button" aria-label="Настройки" aria-haspopup="dialog">
+              <span aria-hidden="true">⚙</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-center">
+          <div class="menu-logo-wrap">
+            <div class="menu-title-row">
+              <div class="logo-rays rays-left" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <h1 class="menu-title">
+                <span class="title-goods">ВОРЧЛИВЫЕ</span>
+                <span class="title-master">ПРОДУКТЫ</span>
+              </h1>
+              <div class="logo-rays rays-right" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="menu-shelf-preview">
+            <canvas id="menu-hero-canvas" width="380" height="132"></canvas>
+          </div>
+
+          <div class="menu-actions">
+            <button id="btn-menu-play" class="btn-play-hero">
+              <span class="play-triangle">▶</span>
+              <span class="play-text-stack">
+                <span class="play-main">ИГРАТЬ</span>
+                <span id="menu-play-sub" class="play-sub">Уровень 1</span>
+              </span>
+            </button>
+            <button id="btn-menu-levels" class="btn-menu-secondary">
+              <span>🗺️</span>
+              <span>Выбрать уровень</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Bottom 4-Tab Navigation Bar -->
+        <nav class="menu-bottom-nav" aria-label="Menu navigation">
+          <button class="nav-tab" data-tab="levels">
+            <span class="nav-icon">🗂️</span>
+            <span class="nav-label">Уровни</span>
+          </button>
+          <button class="nav-tab" data-tab="collection">
+            <span class="nav-icon">📦</span>
+            <span class="nav-label">Коллекция</span>
+          </button>
+          <button class="nav-tab" data-tab="events">
+            <span class="nav-icon">📅</span>
+            <span class="nav-label">События</span>
+          </button>
+        </nav>
+      </section>
+
+      <!-- Top HUD Shell (Hidden while in Main Menu) -->
+      <div id="hud-shell" class="hidden">
+        <header id="hud-top">
+          <div class="hud-left">
+            <button id="btn-home" class="icon-btn btn-home-style" title="Главное меню" aria-label="Главное меню">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 10.5L12 3l9 7.5" />
+                <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5" />
+              </svg>
+            </button>
+            <button id="btn-restart" class="icon-btn" title="Перезапустить уровень" aria-label="Перезапустить уровень">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+            </button>
+            <button id="btn-game-settings" class="icon-btn menu-settings-btn" type="button" data-open-settings aria-label="Настройки" aria-haspopup="dialog"><span aria-hidden="true">⚙</span></button>
+          </div>
+
+          <div class="hud-center">
+            <div class="level-row">
+              <span id="hud-level">Уровень 1</span>
+              <span id="hud-tag" class="level-tag hidden">HARD</span>
+              <span id="hud-streak" class="streak-badge hidden" title="Серия побед">🔥 <span id="hud-streak-val">0</span></span>
+            </div>
+            <div id="hud-moves-pill" class="moves-pill">
+              <span class="hud-art" data-ui-art="icon-moves" aria-hidden="true"><span>👣</span></span><span id="hud-moves">3 Moves</span>
+            </div>
+          </div>
+
+          <div class="hud-right">
+            <button id="btn-levels" class="pill-btn" title="Выбор уровня">
+              <span id="hud-coins-icon" class="hud-art" data-ui-art="icon-coin" aria-hidden="true"><span>🪙</span></span>
+              <span id="hud-coins">100</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Star Chest Progress Bar (in flow right below HUD, zero overlap!) -->
+        <div id="star-progress-wrap" class="star-progress-wrap hidden" role="progressbar" aria-label="Звёздный сундук" aria-valuemin="0" aria-valuemax="9" aria-valuenow="0">
+          <span class="hud-art" data-ui-art="icon-star-chest" aria-hidden="true"><span>🎁</span></span>
+          <div class="star-progress-bar">
+            <div id="star-progress-fill" class="star-progress-fill"></div>
+          </div>
+          <span id="star-progress-label" class="star-progress-label">⭐ 0/9 🎁</span>
+        </div>
+      </div>
+
+      <!-- Bottom Booster Dock (hidden on Main Menu & Level 1 FTUE) -->
+      <footer id="booster-dock" class="booster-dock hidden">
+        <button class="booster-btn" data-booster="undo" title="Отменить ход">
+          <span class="booster-icon" data-ui-art="booster-undo" aria-hidden="true"><span>↩️</span></span>
+          <span class="booster-name">Отмена</span>
+          <span class="booster-badge" id="badge-undo">2</span>
+        </button>
+        <button class="booster-btn" data-booster="shuffle" title="Перемешать полки">
+          <span class="booster-icon" data-ui-art="booster-shuffle" aria-hidden="true"><span>🔀</span></span>
+          <span class="booster-name">Микс</span>
+          <span class="booster-badge" id="badge-shuffle">2</span>
+        </button>
+        <button class="booster-btn" data-booster="magnet" title="Авто-сбор тройки">
+          <span class="booster-icon" data-ui-art="booster-magnet" aria-hidden="true"><span>🧲</span></span>
+          <span class="booster-name">Магнит</span>
+          <span class="booster-badge" id="badge-magnet">1</span>
+        </button>
+      </footer>
+
+      <!-- Modal Backdrop -->
+      <div id="modal-overlay" class="modal-overlay hidden">
+        <!-- Win Modal -->
+        <div id="modal-win" class="modal-card win-card hidden" aria-describedby="win-subtitle">
+          <header class="wc-top">
+            <div class="wc-hero" aria-hidden="true"></div>
+            <i class="wc-spark"></i><i class="wc-spark"></i><i class="wc-spark"></i>
+            <h2 id="win-title" aria-label="Уровень пройден!">
+              <svg viewBox="0 0 520 124" aria-hidden="true">
+                <defs>
+                  <linearGradient id="rib" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b65cf0"/><stop offset="1" stop-color="#7a2bc2"/></linearGradient>
+                  <path id="rib-arc" d="M40 79 Q260 49 480 79"/>
+                </defs>
+                <g stroke="#ffcf7a" stroke-width="4" stroke-linejoin="round">
+                  <path d="M76 56 L4 64 L26 88 L14 119 L100 109 Z M444 56 L516 64 L494 88 L506 119 L420 109 Z" fill="#7427b8"/>
+                  <path d="M60 99 L100 109 L100 92 Z M460 99 L420 109 L420 92 Z" fill="#45127a"/>
+                  <path d="M34 30 Q260 -8 486 30 Q478 64 470 100 Q260 70 50 100 Q42 64 34 30 Z" fill="url(#rib)"/>
+                </g>
+                <path d="M46 39 Q260 4 474 39" fill="none" stroke="#e3adff" stroke-opacity=".7" stroke-width="4" stroke-linecap="round"/>
+                <text text-anchor="middle"><textPath href="#rib-arc" startOffset="50%" textLength="390" lengthAdjust="spacingAndGlyphs">Уровень пройден!</textPath></text>
+              </svg>
+            </h2>
+            <div class="wc-chest" role="img" aria-label="Звёздный сундук">
+              <div id="win-chest"></div>
+              <span id="win-chest-badge">0/9</span>
+            </div>
+            <div class="modal-stars" id="win-stars" role="img" aria-label="Три звезды"></div>
+          </header>
+          <div class="wc-body">
+            <p id="win-subtitle">Отличная сортировка!</p>
+            <span class="wc-label">Награды:</span>
+            <div class="wc-tiles">
+              <div class="wc-tile" id="win-coins-tile">
+                <img src="./assets/ui-refresh/icon-coin.webp" alt="Монеты" />
+                <strong id="win-coins">30</strong>
+                <span id="win-streak-row" class="hidden">🔥 серия <span id="win-streak-coins">+10</span></span>
+              </div>
+              <div class="wc-tile"><div class="wc-tile-stars" id="win-tile-stars" aria-hidden="true"></div></div>
+            </div>
+            <div class="modal-actions">
+              <button id="btn-next-level" class="wc-btn wc-btn--green">Дальше →</button>
+              <button id="btn-double-coins" class="wc-btn wc-btn--gold">
+                <svg class="wc-film" viewBox="0 0 60 44" aria-hidden="true"><rect x="2" y="2" width="56" height="40" rx="8" fill="#8e3bd0" stroke="#5b1c93" stroke-width="4"/><path d="M9 9h5v5H9zM9 19.500h5v5H9zM9 30h5v5H9z" fill="#e9c9ff"/><path d="M27 12 L45 22 L27 32 Z" fill="#fff" stroke="#fff" stroke-width="3" stroke-linejoin="round"/></svg>
+                <span>Смотреть рекламу</span><span class="wc-x2">×2</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- New Items Modal: показывается после победы, если на уровне открылись новые предметы -->
+        <div id="modal-new-items" class="modal-card result-card store-sign hidden" aria-labelledby="new-items-title" aria-describedby="new-items-label">
+          <header class="store-sign-top">
+          <h2 id="new-items-title">Новые предметы!</h2>
+          </header>
+          <div class="store-sign-body">
+          <div class="collection-progress" role="progressbar" aria-valuemin="0" id="new-items-progress">
+            <div class="collection-progress-fill" id="new-items-fill"></div>
+            <span class="collection-progress-label" id="new-items-label">0 / 0</span>
+          </div>
+          <div class="new-items-grid" id="new-items-grid"></div>
+          <div class="modal-actions">
+            <button id="btn-new-items-continue" class="btn-primary store-button store-button--green">Продолжить →</button>
+          </div>
+          </div>
+        </div>
+
+        <!-- Out of Moves / Revive Modal -->
+        <div id="modal-lose" class="modal-card hidden" aria-describedby="lose-subtitle lose-status">
+          <div class="br-ribbon"><h2 id="lose-title">Ходы закончились</h2></div>
+          <div class="lose-hero" aria-hidden="true"><canvas id="lose-hero-canvas" width="300" height="300"></canvas><i></i><i></i><i></i><i></i></div>
+          <p class="modal-subtitle" id="lose-subtitle">Выбери, как продолжить.</p>
+          <div id="lose-status" class="remaining-status"><span>Осталось товаров</span><strong id="lose-remaining">0</strong></div>
+          <div class="modal-actions">
+            <button id="btn-revive-ad" class="wc-btn">
+              <span>+4 хода<span class="action-detail revive-time hidden">и +25 секунд</span></span><svg class="ad-ico" viewBox="0 0 60 44" aria-hidden="true"><rect x="2" y="2" width="56" height="40" rx="9" fill="#fff" stroke="#3d1466" stroke-width="4"/><path d="M8 9h6v6H8zM8 19h6v6H8zM8 29h6v6H8z" fill="#8e3bd0"/><path d="M27 12 L46 22 L27 32 Z" fill="#e5303c" stroke="#e5303c" stroke-width="3" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="btn-revive-coins" class="wc-btn br-orange">
+              <span>+4 хода<span class="action-detail revive-time hidden">и +25 секунд</span></span><span class="br-price">50 <img src="./assets/ui-refresh/icon-coin.webp" alt="монет" /></span>
+            </button>
+            <button id="btn-retry-level" class="wc-btn br-purple">Начать заново</button>
+          </div>
+        </div>
+
+        <!-- Бустер за рекламу: вопрос «Да / Нет» -->
+        <div id="modal-ask" class="modal-card hidden">
+          <button id="btn-ask-close" class="close-x" aria-label="Закрыть">✕</button>
+          <div class="br-ribbon"><h2 id="ask-title">Бустер</h2></div>
+          <img id="ask-art" class="ask-art" alt="" />
+          <p class="ask-text">Получить бустер?</p>
+          <div class="ask-row">
+            <button id="btn-ask-yes" class="wc-btn" aria-label="Да, посмотреть рекламу">Да <svg class="ad-ico" viewBox="0 0 60 44" aria-hidden="true"><rect x="2" y="2" width="56" height="40" rx="9" fill="#fff" stroke="#3d1466" stroke-width="4"/><path d="M8 9h6v6H8zM8 19h6v6H8zM8 29h6v6H8z" fill="#8e3bd0"/><path d="M27 12 L46 22 L27 32 Z" fill="#e5303c" stroke="#e5303c" stroke-width="3" stroke-linejoin="round"/></svg></button>
+            <button id="btn-ask-no" class="wc-btn br-grey">Нет</button>
+          </div>
+        </div>
+
+        <!-- Level Selector Modal -->
+        <div id="modal-levels" class="modal-card lv-card hidden">
+          <h2 id="lv-title" aria-label="Уровни">
+            <svg viewBox="0 0 520 124" aria-hidden="true">
+              <defs>
+                <linearGradient id="lv-rib" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b65cf0"/><stop offset="1" stop-color="#7a2bc2"/></linearGradient>
+                <path id="lv-arc" d="M40 81 Q260 51 480 81"/>
+              </defs>
+              <g stroke="#ffcf7a" stroke-width="4" stroke-linejoin="round">
+                <path d="M76 56 L4 64 L26 88 L14 119 L100 109 Z M444 56 L516 64 L494 88 L506 119 L420 109 Z" fill="#7427b8"/>
+                <path d="M60 99 L100 109 L100 92 Z M460 99 L420 109 L420 92 Z" fill="#45127a"/>
+                <path d="M34 30 Q260 -8 486 30 Q478 64 470 100 Q260 70 50 100 Q42 64 34 30 Z" fill="url(#lv-rib)"/>
+              </g>
+              <path d="M46 39 Q260 4 474 39" fill="none" stroke="#e3adff" stroke-opacity=".7" stroke-width="4" stroke-linecap="round"/>
+              <text text-anchor="middle"><textPath href="#lv-arc" startOffset="50%">Уровни</textPath></text>
+            </svg>
+          </h2>
+          <button id="btn-close-levels" class="lv-close" aria-label="Закрыть уровни"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5 L19 19 M19 5 L5 19" stroke="#fff" stroke-width="5" stroke-linecap="round"/></svg></button>
+          <div class="lv-progress" id="levels-progress" role="img">
+            <span id="levels-progress-star"></span><div class="lv-bar"><i id="levels-progress-fill"></i></div><b id="levels-progress-label"></b>
+          </div>
+          <div id="levels-grid" class="lv-grid"></div>
+          <button id="btn-levels-play" class="wc-btn wc-btn--green"></button>
+        </div>
+
+        <!-- Collection Modal (Character Collection) -->
+        <div id="modal-collection" class="modal-card modal-wide store-panel hidden">
+          <div class="modal-header-row">
+            <h2>Коллекция</h2>
+            <button id="btn-close-collection" class="close-x" aria-label="Закрыть коллекцию">✕</button>
+          </div>
+          <p class="modal-subtitle">Все ворчливые продукты</p>
+          <div id="collection-grid" class="collection-grid"></div>
+        </div>
+
+        <!-- Events & Rewards Modal -->
+        <div id="modal-events" class="modal-card modal-wide store-panel hidden">
+          <div class="modal-header-row">
+            <h2>События</h2>
+            <button id="btn-close-events" class="close-x" aria-label="Закрыть события">✕</button>
+          </div>
+          <div id="events-list" class="events-list"></div>
+        </div>
+
+        <!-- Simulated Portal Ad Modal -->
+        <div id="modal-ad" class="modal-card modal-ad-sim hidden">
+          <div class="ad-sim-pill">PORTAL SDK SIMULATION</div>
+          <h3 id="ad-sim-title">Rewarded Ad</h3>
+          <p id="ad-sim-placement" class="ad-sim-sub">placement: revive_moves</p>
+          <div class="ad-progress-track">
+            <div id="ad-progress-bar" class="ad-progress-bar"></div>
+          </div>
+          <p id="ad-sim-timer" class="ad-sim-timer">2s</p>
+        </div>
+      </div>
+
+      <dialog id="settings-dialog" class="store-panel" aria-labelledby="settings-heading">
+        <header class="settings-heading">
+          <h2 id="settings-heading">Настройки</h2>
+          <button id="settings-close" type="button" aria-label="Закрыть настройки">✕</button>
+        </header>
+        <label class="settings-toggle"><span>Звук</span><input id="settings-sound" type="checkbox" role="switch"></label>
+        <label class="settings-toggle"><span>Громкость</span><input id="settings-volume" type="range" min="0" max="100" step="5"></label>
+        <div class="settings-toggle"><span>Язык</span><div class="lang-switch"><button type="button" data-lang="ru" lang="ru">Рус</button><button type="button" data-lang="en" lang="en">Eng</button></div></div>
+        <label class="settings-toggle"><span>Анимации интерфейса</span><input id="settings-motion" type="checkbox" role="switch"></label>
+      </dialog>
+
+      <button id="dev-entry" type="button" aria-label="Режим разработчика" aria-haspopup="dialog">DEV</button>
+      <dialog id="dev-dialog" aria-labelledby="dev-heading">
+        <header class="dev-heading">
+          <h2 id="dev-heading">Режим разработчика</h2>
+          <button type="button" id="dev-close" aria-label="Закрыть">✕</button>
+        </header>
+        <nav class="dev-tabs" aria-label="Разделы панели разработчика">
+          <button type="button" data-dev-tab="levels" aria-pressed="true">Уровни</button>
+          <button type="button" data-dev-tab="characters" aria-pressed="false">Персонажи</button>
+          <button type="button" data-dev-tab="sandbox" aria-pressed="false">Песочница</button>
+          <button type="button" data-dev-tab="ui" aria-pressed="false">Настройки UI</button>
+          <button type="button" data-dev-tab="voice" aria-pressed="false">Голос</button>
+        </nav>
+        <section data-dev-pane="levels">
+          <label class="dev-check"><input id="dev-unlock-all" type="checkbox"> Открыть все уровни</label>
+          <button id="dev-reset-progress" type="button" class="dev-danger">Сбросить уровни и прогресс</button>
+        </section>
+        <section data-dev-pane="characters" hidden>
+          <div id="dev-gallery"></div>
+        </section>
+        <section data-dev-pane="sandbox" hidden>
+          <label class="dev-field">Товар для сцены<select id="sandbox-item"></select></label>
+          <div class="sandbox-tools">
+            <button id="sandbox-erase" type="button" aria-pressed="false">Убирать товары</button>
+            <button id="sandbox-clear" type="button">Очистить сцену</button>
+          </div>
+          <p id="sandbox-status" role="status">Выберите товар и нажмите на слот. Стрелки перемещают фокус, Enter ставит товар, Delete убирает.</p>
+          <div id="sandbox-board"><canvas id="sandbox-canvas" aria-label="Сцена с живыми товарами"></canvas><div id="sandbox-slots"></div></div>
+        </section>
+        <section data-dev-pane="voice" hidden>
+          <label class="dev-field">Набор голоса в игре
+            <select id="voice-game-set"></select>
+          </label>
+          <label class="dev-field">Настраиваемый набор (ползунки ниже относятся к нему)
+            <select id="voice-edit-set"></select>
+          </label>
+          <label class="dev-field">Фраза для пробы
+            <select id="voice-phrase"></select>
+          </label>
+          <label class="dev-field">Пресет голоса
+            <select id="voice-preset"></select>
+          </label>
+          <div class="sandbox-tools">
+            <button type="button" id="voice-play">▶ Проиграть</button>
+            <button type="button" id="voice-reset">Сбросить голос</button>
+            <button type="button" id="voice-copy">Скопировать значения</button>
+          </div>
+          <div id="voice-sliders"></div>
+          <details class="voice-group" id="voice-chars">
+            <summary>Голоса персонажей (у каждого свой)</summary>
+            <label class="dev-field">Персонаж
+              <select id="vc-type"></select>
+            </label>
+            <p id="vc-info" class="small"></p>
+            <label class="dev-field">Набор голоса
+              <select id="vc-set"></select>
+            </label>
+            <label class="dev-field">Тон (множитель к набору) <output id="vc-pitch-out"></output>
+              <input id="vc-pitch" type="range" min="0.6" max="1.6" step="0.01">
+            </label>
+            <label class="dev-field">Темп (множитель к набору) <output id="vc-tempo-out"></output>
+              <input id="vc-tempo" type="range" min="0.7" max="1.4" step="0.01">
+            </label>
+            <label class="dev-field">Тембр (добавка к набору) <output id="vc-tembre-out"></output>
+              <input id="vc-tembre" type="range" min="-0.6" max="0.6" step="0.05">
+            </label>
+            <div class="sandbox-tools">
+              <button type="button" id="vc-play">▶ Сказать</button>
+              <button type="button" id="vc-reroll">🎲 Новый голос</button>
+              <button type="button" id="vc-reset">Сбросить персонажа</button>
+              <button type="button" id="vc-reset-all">Сбросить всех</button>
+            </div>
+          </details>
+          <fieldset class="dev-field" id="voice-lines"><legend>Какие реплики говорят персонажи</legend></fieldset>
+          <p id="voice-status" role="status">Настройки сохраняются сами и сразу работают в игре.</p>
+        </section>
+        <section data-dev-pane="ui" hidden>
+          <label class="dev-field">Цвет вторичных кнопок
+            <select id="dev-palette">
+              <option value="gold">Золотой</option>
+              <option value="peach">Персиковый</option>
+              <option value="mint">Мятный</option>
+            </select>
+          </label>
+          <label class="dev-field">Ширина витрины <output for="dev-width"></output>
+            <input id="dev-width" type="range" min="280" max="620" step="10">
+          </label>
+          <label class="dev-field">Размер текста меню <output for="dev-text"></output>
+            <input id="dev-text" type="range" min="90" max="120" step="5">
+          </label>
+          <label class="dev-check"><input id="dev-motion" type="checkbox"> Анимации меню и интерфейса</label>
+          <button type="button" id="dev-reset">Вернуть настройки по умолчанию</button>
+        </section>
+      </dialog>
+
+      <!-- Hidden Dev-Only Analytics Drawer (open via Ctrl+Shift+M — invisible to players) -->
+      <aside id="metrics-drawer" class="metrics-drawer hidden">
+        <div class="drawer-header">
+          <div>
+            <h3>📊 Analytics &amp; Churn Lab</h3>
+            <span class="drawer-sub">Dev Only (Ctrl+Shift+M)</span>
+          </div>
+          <button id="btn-close-metrics" class="close-x">✕</button>
+        </div>
+        <div id="metrics-content" class="drawer-body"></div>
+        <div class="drawer-footer">
+          <button id="btn-export-metrics" class="btn-small">Экспорт JSON</button>
+          <button id="btn-reset-metrics" class="btn-small btn-danger">Сбросить</button>
+        </div>
+      </aside>
+    </div>
+
+  </body>
+</html>
